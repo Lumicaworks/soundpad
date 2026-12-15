@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SoundPad" />
+  <meta name="theme-color" content="#111318" />
+  <title>SoundPad</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>SoundPad</h1>
+      </div>
+      <div class="topbar-actions">
+        <button id="modeBtn" class="pill-btn" type="button" title="再生モード切替">
+          <span id="modeIcon">🔁</span>
+          <span id="modeLabel">連打</span>
+        </button>
+        <button id="stopAllBtn" class="pill-btn danger" type="button" title="すべて停止">
+          <span>■</span>
+          <span>全停止</span>
+        </button>
+        <button id="editToggleBtn" class="pill-btn" type="button" title="並び替え・編集">
+          <span>✎</span>
+          <span id="editToggleLabel">編集</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-area">
+      <div id="emptyHint" class="empty-hint hidden">
+        <div class="empty-icon">🎛️</div>
+        <p class="empty-title">ボタンがまだありません</p>
+        <p class="empty-desc">下の「＋ ボタンを追加」から音声ファイルを選んで、最初のポン出しボタンを作ってみましょう。</p>
+      </div>
+
+      <div id="padGrid" class="pad-grid" aria-live="polite"></div>
+    </main>
+
+    <footer class="bottom-bar">
+      <button id="addPadBtn" class="add-pad-btn" type="button">
+        <span>＋</span>
+        <span>ボタンを追加</span>
+      </button>
+      <div class="status-note" id="statusNote">※音が出ないときはiPhoneの消音モードを確認</div>
+    </footer>
+  </div>
+
+  <!-- ボタン作成・編集モーダル -->
+  <div id="editorModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="modalTitle">新しいボタン</h2>
+        <button id="closeModalBtn" class="icon-close-btn" type="button" aria-label="閉じる">✕</button>
+      </div>
+
+      <form id="padForm" class="modal-body">
+        <input type="hidden" id="padIdInput" />
+
+        <!-- 名前と色 -->
+        <div class="field-group">
+          <label class="field-label" for="padNameInput">ボタンの名前</label>
+          <input id="padNameInput" class="text-input" type="text" maxlength="24" placeholder="例：歓声、ピンポーン、効果音1" required />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">ボタンの色</label>
+          <div class="color-row">
+            <div id="colorSwatches" class="color-swatches"></div>
+            <label class="custom-color-wrap" title="カスタムカラー">
+              <input id="customColorInput" type="color" value="#3b82f6" />
+              <span>自由色</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 音声ファイル -->
+        <div class="field-group">
+          <label class="field-label">音声ファイル</label>
+          <div class="file-picker-row">
+            <label class="file-btn" for="audioFileInput">
+              <span>🎵</span>
+              <span id="fileBtnText">音声を選ぶ (mp3 / m4a / wav)</span>
+            </label>
+            <input id="audioFileInput" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.mp4" class="sr-only" />
+          </div>
+          <div id="fileInfoLine" class="file-info hidden"></div>
+          <div id="fileErrorLine" class="file-error hidden"></div>
+        </div>
+
+        <!-- トリミング & 音量 (音声ロード後に有効化) -->
+        <div id="audioControls" class="audio-controls hidden">
+          <div class="waveform-box">
+            <canvas id="waveformCanvas" width="600" height="120"></canvas>
+            <div id="waveformRangeLabel" class="waveform-range-label">0.00s 〜 0.00s（長さ 0.00s）</div>
+          </div>
+
+          <div class="trim-grid">
+            <div class="trim-field">
+              <div class="trim-head">
+                <label for="startTimeInput">始まり (秒)</label>
+                <div class="step-btns">
+                  <button type="button" class="step-btn" data-target="start" data-delta="-0.1">-0.1</button>
+                  <button type="button" class="step-btn" data-target="start" data-delta="0.1">+0.1</button>
+                </div>
+              </div>
+              <input id="startRange" type="range" min="0" max="10" step="0.01" value="0" />
+              <input id="startTimeInput" class="num-input" type="number" min="0" step="0.01" value="0.00" />
+            </div>
+
+            <div class="trim-field">
+              <div class="trim-head">
+                <label for="endTimeInput">終わり (秒)</label>
+                <div class="step-btns">
+                  <button type="button" class="step-btn" data-target="end" data-delta="-0.1">-0.1</button>
+                  <button type="button" class="step-btn" data-target="end" data-delta="0.1">+0.1</button>
+                </div>
+              </div>
+              <input id="endRange" type="range" min="0" max="10" step="0.01" value="0" />
+              <input id="endTimeInput" class="num-input" type="number" min="0" step="0.01" value="0.00" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="trim-head">
+              <label class="field-label" for="volumeRange">音量</label>
+              <span id="volumeLabel" class="volume-badge">100%</span>
+            </div>
+            <input id="volumeRange" type="range" min="0" max="150" step="1" value="100" />
+          </div>
+
+          <div class="preview-row">
+            <button id="previewBtn" class="preview-btn" type="button">▶ 設定した範囲を試聴</button>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="deletePadBtn" class="btn-danger hidden" type="button">削除</button>
+          <div class="footer-right">
+            <button id="cancelModalBtn" class="btn-secondary" type="button">キャンセル</button>
+            <button id="savePadBtn" class="btn-primary" type="submit">保存</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
