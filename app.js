@@ -29,9 +29,10 @@
   let editMode = false;
   let modeIndex = 0;
 
-  // キャッシュ: padId -> AudioBuffer
+  // キャッシュ: padId -> AudioBuffer / wavBlobUrl
   const decodedCache = new Map();
-  // 再生中のノード管理: padId -> Set<{ source, gain, stopTimer, rafId, startAt, duration }>
+  const wavUrlCache = new Map();
+  // 再生中の管理: padId -> Set<{ audio, rafId, startAt, durationMs }>
   const activePlaybacks = new Map();
 
   // モーダル編集中の一時データ
@@ -273,13 +274,85 @@
     return Number(s || 0).toFixed(2);
   }
 
-  // --- 再生制御 ---
+  // --- 切り出し＆音量反映済みWAV生成（iPhone Safari <audio>再生用） ---
+  function encodeWavUrl(audioBuffer, startTime, endTime, volumePercent) {
+    const sampleRate = audioBuffer.sampleRate;
+    const numChannels = Math.min(2, audioBuffer.numberOfChannels);
+    const startSample = Math.max(0, Math.floor((startTime || 0) * sampleRate));
+    const endSample = Math.min(audioBuffer.length, Math.floor((endTime || audioBuffer.duration) * sampleRate));
+    const frameCount = Math.max(1, endSample - startSample);
+    const gain = Math.max(0, (volumePercent ?? 100) / 100);
+
+    const bytesPerSample = 2;
+    const dataSize = frameCount * numChannels * bytesPerSample;
+    const outBuffer = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(outBuffer);
+
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataSize, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
+    view.setUint16(32, numChannels * bytesPerSample, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, dataSize, true);
+
+    const channels = [];
+    for (let c = 0; c < numChannels; c++) {
+      channels.push(audioBuffer.getChannelData(c));
+    }
+
+    let offset = 44;
+    for (let i = 0; i < frameCount; i++) {
+      const idx = startSample + i;
+      for (let c = 0; c < numChannels; c++) {
+        let s = (channels[c][idx] || 0) * gain;
+        if (s > 1) s = 1;
+        else if (s < -1) s = -1;
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        offset += 2;
+      }
+    }
+
+    const blob = new Blob([outBuffer], { type: 'audio/wav' });
+    return URL.createObjectURL(blob);
+  }
+
+  function revokeWavUrl(padId) {
+    if (wavUrlCache.has(padId)) {
+      URL.revokeObjectURL(wavUrlCache.get(padId));
+      wavUrlCache.delete(padId);
+    }
+  }
+
+  async function getPadWavUrl(pad) {
+    if (wavUrlCache.has(pad.id)) {
+      return wavUrlCache.get(pad.id);
+    }
+    const buffer = await getDecodedBuffer(pad);
+    const url = encodeWavUrl(buffer, pad.startTime, pad.endTime, pad.volume);
+    wavUrlCache.set(pad.id, url);
+    return url;
+  }
+
+  // --- 再生制御 (<audio> ベースで消音モード貫通) ---
   function stopPadPlaybacks(padId) {
     const set = activePlaybacks.get(padId);
     if (!set) return;
     for (const item of set) {
-      try { item.source.stop(); } catch (_) {}
-      if (item.stopTimer) clearTimeout(item.stopTimer);
+      try {
+        item.audio.pause();
+        item.audio.currentTime = 0;
+      } catch (_) {}
       if (item.rafId) cancelAnimationFrame(item.rafId);
     }
     set.clear();
@@ -302,31 +375,20 @@
     }
   }
 
-  function startBufferPlayback(ctx, pad, buffer) {
-    const start = Math.max(0, Math.min(pad.startTime || 0, buffer.duration));
-    const end = Math.max(start + 0.05, Math.min(pad.endTime || buffer.duration, buffer.duration));
-    const playDur = Math.max(0.05, end - start);
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-
-    const gain = ctx.createGain();
-    gain.gain.value = Math.max(0, (pad.volume ?? 100) / 100);
-
-    source.connect(gain);
-    gain.connect(ctx.destination);
+  function startAudioElementPlayback(pad, wavUrl) {
+    const dur = Math.max(0.05, (pad.endTime || pad.duration || 1) - (pad.startTime || 0));
+    const audio = new Audio(wavUrl);
+    audio.setAttribute('playsinline', '');
 
     if (!activePlaybacks.has(pad.id)) {
       activePlaybacks.set(pad.id, new Set());
     }
     const set = activePlaybacks.get(pad.id);
     const playback = {
-      source,
-      gain,
+      audio,
       startAt: performance.now(),
-      durationMs: playDur * 1000,
-      rafId: null,
-      stopTimer: null
+      durationMs: dur * 1000,
+      rafId: null
     };
     set.add(playback);
 
@@ -334,11 +396,11 @@
       if (!set.has(playback)) return;
       const elapsed = performance.now() - playback.startAt;
       const ratio = elapsed / playback.durationMs;
-      if (ratio >= 1) {
+      if (ratio >= 1 && audio.ended) {
         cleanup();
         return;
       }
-      updatePadVisual(pad.id, true, ratio);
+      updatePadVisual(pad.id, true, Math.min(1, ratio));
       playback.rafId = requestAnimationFrame(tick);
     };
 
@@ -346,21 +408,22 @@
       if (!set.has(playback)) return;
       set.delete(playback);
       if (playback.rafId) cancelAnimationFrame(playback.rafId);
-      if (playback.stopTimer) clearTimeout(playback.stopTimer);
       if (set.size === 0) {
         updatePadVisual(pad.id, false, 0);
       }
-      scheduleKeepAliveStop();
     };
 
-    source.onended = cleanup;
-    playback.stopTimer = setTimeout(() => {
-      try { source.stop(); } catch (_) {}
-      cleanup();
-    }, playDur * 1000 + 40);
-
-    source.start(0, start, playDur);
-    playback.rafId = requestAnimationFrame(tick);
+    audio.addEventListener('ended', cleanup, { once: true });
+    audio.addEventListener('error', cleanup, { once: true });
+    audio.play()
+      .then(() => {
+        playback.startAt = performance.now();
+        playback.rafId = requestAnimationFrame(tick);
+      })
+      .catch((err) => {
+        console.error('Audio play failed:', err);
+        cleanup();
+      });
   }
 
   function triggerPad(pad) {
@@ -369,7 +432,7 @@
       return;
     }
 
-    const ctx = ensureAudioContext();
+    enablePlaybackAudioSession();
     const mode = MODES[modeIndex].key;
     const currentSet = activePlaybacks.get(pad.id);
 
@@ -381,19 +444,22 @@
       stopPadPlaybacks(pad.id);
     }
 
-    const cached = decodedCache.get(pad.id);
-    if (cached) {
-      startBufferPlayback(ctx, pad, cached);
+    const cachedUrl = wavUrlCache.get(pad.id);
+    if (cachedUrl) {
+      startAudioElementPlayback(pad, cachedUrl);
       return;
     }
 
-    getDecodedBuffer(pad)
-      .then((buffer) => {
-        predecodeAllPads();
-        startBufferPlayback(ctx, pad, buffer);
+    // 未生成の場合は元の音声をデコードしてWAV生成→再生
+    getPadWavUrl(pad)
+      .then((url) => {
+        startAudioElementPlayback(pad, url);
       })
       .catch((err) => {
-        console.error('Decode failed:', err);
+        console.error('WAV build failed, fallback to raw blob:', err);
+        const rawBlob = new Blob([pad.audioData], { type: pad.mimeType || 'audio/mpeg' });
+        const rawUrl = URL.createObjectURL(rawBlob);
+        startAudioElementPlayback(pad, rawUrl);
       });
   }
 
@@ -667,16 +733,19 @@
     drawWaveform();
   }
 
-  // --- 試聴 ---
+  // --- 試聴 (<audio>ベース) ---
   function stopPreview() {
     if (!previewState) return;
-    try { previewState.source.stop(); } catch (_) {}
+    try {
+      previewState.audio.pause();
+      previewState.audio.currentTime = 0;
+    } catch (_) {}
     if (previewState.rafId) cancelAnimationFrame(previewState.rafId);
+    if (previewState.url) URL.revokeObjectURL(previewState.url);
     previewState = null;
     previewBtn.textContent = '▶ 設定した範囲を試聴';
     previewBtn.classList.remove('playing');
     if (draftAudio.buffer) drawWaveform(null);
-    scheduleKeepAliveStop();
   }
 
   function togglePreview() {
@@ -686,20 +755,19 @@
     }
     if (!draftAudio.buffer) return;
 
-    const ctx = ensureAudioContext();
+    enablePlaybackAudioSession();
     const start = parseFloat(startTimeInput.value) || 0;
     const end = parseFloat(endTimeInput.value) || draftAudio.duration;
     const dur = Math.max(0.05, end - start);
+    const vol = parseFloat(volumeRange.value) || 100;
 
-    const source = ctx.createBufferSource();
-    source.buffer = draftAudio.buffer;
-    const gain = ctx.createGain();
-    gain.gain.value = (parseFloat(volumeRange.value) || 100) / 100;
-    source.connect(gain);
-    gain.connect(ctx.destination);
+    const url = encodeWavUrl(draftAudio.buffer, start, end, vol);
+    const audio = new Audio(url);
+    audio.setAttribute('playsinline', '');
 
     const state = {
-      source,
+      audio,
+      url,
       startAt: performance.now(),
       startOffset: start,
       durationMs: dur * 1000,
@@ -712,19 +780,27 @@
     const tick = () => {
       if (previewState !== state) return;
       const elapsed = performance.now() - state.startAt;
-      if (elapsed >= state.durationMs) {
+      if (elapsed >= state.durationMs && audio.ended) {
         stopPreview();
         return;
       }
-      drawWaveform(state.startOffset + elapsed / 1000);
+      drawWaveform(Math.min(end, state.startOffset + elapsed / 1000));
       state.rafId = requestAnimationFrame(tick);
     };
 
-    source.onended = () => {
+    audio.addEventListener('ended', () => {
       if (previewState === state) stopPreview();
-    };
-    source.start(0, start, dur);
-    state.rafId = requestAnimationFrame(tick);
+    }, { once: true });
+
+    audio.play()
+      .then(() => {
+        state.startAt = performance.now();
+        state.rafId = requestAnimationFrame(tick);
+      })
+      .catch((err) => {
+        console.error('Preview failed:', err);
+        stopPreview();
+      });
   }
 
   // --- イベントリスナー ---
@@ -848,6 +924,8 @@
 
     await putPad(pad);
     decodedCache.set(id, draftAudio.buffer);
+    revokeWavUrl(id);
+    wavUrlCache.set(id, encodeWavUrl(draftAudio.buffer, pad.startTime, pad.endTime, pad.volume));
 
     if (isNew) {
       pads.push(pad);
@@ -865,6 +943,7 @@
     stopPadPlaybacks(id);
     await removePadFromDB(id);
     decodedCache.delete(id);
+    revokeWavUrl(id);
     pads = pads.filter((p) => p.id !== id).map((p, idx) => ({ ...p, order: idx }));
     for (const p of pads) {
       await putPad(p);
@@ -876,11 +955,13 @@
   // --- 初期化 ---
   async function init() {
     enablePlaybackAudioSession();
-    document.addEventListener('touchstart', () => ensureAudioContext(), { once: true, passive: true });
-    document.addEventListener('pointerdown', () => ensureAudioContext(), { once: true, passive: true });
     db = await openDB();
     pads = await getAllPads();
     renderPads();
+    // 事前に切り出しWAVを生成しておき、タップ直後に同期再生できるようにする
+    for (const p of pads) {
+      getPadWavUrl(p).catch(() => {});
+    }
   }
 
   init().catch((err) => {
