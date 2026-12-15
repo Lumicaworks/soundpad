@@ -131,16 +131,48 @@
     });
   }
 
-  // --- AudioContext (iOS Safariアンロック対応) ---
+  // --- AudioContext (iOS Safariアンロック & 消音モード回避対応) ---
+  function enablePlaybackAudioSession() {
+    if ('audioSession' in navigator) {
+      try {
+        navigator.audioSession.type = 'playback';
+      } catch (_) {}
+    }
+  }
+
+  function unlockAudioContextSync(ctx) {
+    try {
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const silentBuf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = silentBuf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (_) {}
+  }
+
   function ensureAudioContext() {
+    enablePlaybackAudioSession();
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
     }
-    if (audioCtx.state === 'suspended') {
-      audioCtx.resume().catch(() => {});
-    }
+    unlockAudioContextSync(audioCtx);
     return audioCtx;
+  }
+
+  function predecodeAllPads() {
+    const ctx = audioCtx;
+    if (!ctx) return;
+    pads.forEach((p) => {
+      if (!decodedCache.has(p.id) && p.audioData) {
+        ctx.decodeAudioData(p.audioData.slice(0))
+          .then((buf) => decodedCache.set(p.id, buf))
+          .catch(() => {});
+      }
+    });
   }
 
   async function getDecodedBuffer(pad) {
@@ -198,32 +230,7 @@
     }
   }
 
-  async function triggerPad(pad) {
-    if (editMode) {
-      openEditor(pad);
-      return;
-    }
-
-    const ctx = ensureAudioContext();
-    const mode = MODES[modeIndex].key;
-    const currentSet = activePlaybacks.get(pad.id);
-
-    if (mode === 'toggle' && currentSet && currentSet.size > 0) {
-      stopPadPlaybacks(pad.id);
-      return;
-    }
-    if (mode === 'retrigger') {
-      stopPadPlaybacks(pad.id);
-    }
-
-    let buffer;
-    try {
-      buffer = await getDecodedBuffer(pad);
-    } catch (err) {
-      console.error('Decode failed:', err);
-      return;
-    }
-
+  function startBufferPlayback(ctx, pad, buffer) {
     const start = Math.max(0, Math.min(pad.startTime || 0, buffer.duration));
     const end = Math.max(start + 0.05, Math.min(pad.endTime || buffer.duration, buffer.duration));
     const playDur = Math.max(0.05, end - start);
@@ -281,6 +288,40 @@
 
     source.start(0, start, playDur);
     playback.rafId = requestAnimationFrame(tick);
+  }
+
+  function triggerPad(pad) {
+    if (editMode) {
+      openEditor(pad);
+      return;
+    }
+
+    const ctx = ensureAudioContext();
+    const mode = MODES[modeIndex].key;
+    const currentSet = activePlaybacks.get(pad.id);
+
+    if (mode === 'toggle' && currentSet && currentSet.size > 0) {
+      stopPadPlaybacks(pad.id);
+      return;
+    }
+    if (mode === 'retrigger') {
+      stopPadPlaybacks(pad.id);
+    }
+
+    const cached = decodedCache.get(pad.id);
+    if (cached) {
+      startBufferPlayback(ctx, pad, cached);
+      return;
+    }
+
+    getDecodedBuffer(pad)
+      .then((buffer) => {
+        predecodeAllPads();
+        startBufferPlayback(ctx, pad, buffer);
+      })
+      .catch((err) => {
+        console.error('Decode failed:', err);
+      });
   }
 
   // --- 一覧描画 ---
@@ -760,6 +801,9 @@
 
   // --- 初期化 ---
   async function init() {
+    enablePlaybackAudioSession();
+    document.addEventListener('touchstart', () => ensureAudioContext(), { once: true, passive: true });
+    document.addEventListener('pointerdown', () => ensureAudioContext(), { once: true, passive: true });
     db = await openDB();
     pads = await getAllPads();
     renderPads();
