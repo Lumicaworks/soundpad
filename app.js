@@ -132,6 +132,77 @@
   }
 
   // --- AudioContext (iOS Safariアンロック & 消音モード回避対応) ---
+  // 0.25秒の無音WAV (8kHz, 8bit, mono): iOSで<audio>再生によりサイレントスイッチを貫通させる
+  const SILENT_WAV_URI = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+  let keepAliveAudio = null;
+  let keepAliveStopTimer = null;
+
+  function makeSilentWavDataUri() {
+    // 0.2秒 (8000Hz * 0.2 = 1600サンプル) の無音PCM WAVを動的生成
+    const numSamples = 1600;
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true);
+    view.setUint32(28, 8000, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples, true);
+    for (let i = 0; i < numSamples; i++) view.setUint8(44 + i, 128);
+    let binary = '';
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return 'data:audio/wav;base64,' + btoa(binary);
+  }
+
+  function startKeepAliveAudioSync() {
+    if (keepAliveStopTimer) {
+      clearTimeout(keepAliveStopTimer);
+      keepAliveStopTimer = null;
+    }
+    if (!keepAliveAudio) {
+      keepAliveAudio = new Audio(makeSilentWavDataUri());
+      keepAliveAudio.loop = true;
+      keepAliveAudio.setAttribute('playsinline', '');
+      keepAliveAudio.volume = 0.01;
+    }
+    if (keepAliveAudio.paused) {
+      keepAliveAudio.play().catch(() => {});
+    }
+  }
+
+  function scheduleKeepAliveStop() {
+    let anyPlaying = !!previewState;
+    if (!anyPlaying) {
+      for (const set of activePlaybacks.values()) {
+        if (set.size > 0) { anyPlaying = true; break; }
+      }
+    }
+    if (anyPlaying) return;
+    if (keepAliveStopTimer) clearTimeout(keepAliveStopTimer);
+    keepAliveStopTimer = setTimeout(() => {
+      let stillPlaying = !!previewState;
+      if (!stillPlaying) {
+        for (const set of activePlaybacks.values()) {
+          if (set.size > 0) { stillPlaying = true; break; }
+        }
+      }
+      if (!stillPlaying && keepAliveAudio && !keepAliveAudio.paused) {
+        keepAliveAudio.pause();
+      }
+    }, 1200);
+  }
+
   function enablePlaybackAudioSession() {
     if ('audioSession' in navigator) {
       try {
@@ -155,6 +226,7 @@
 
   function ensureAudioContext() {
     enablePlaybackAudioSession();
+    startKeepAliveAudioSync();
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
@@ -278,6 +350,7 @@
       if (set.size === 0) {
         updatePadVisual(pad.id, false, 0);
       }
+      scheduleKeepAliveStop();
     };
 
     source.onended = cleanup;
@@ -603,6 +676,7 @@
     previewBtn.textContent = '▶ 設定した範囲を試聴';
     previewBtn.classList.remove('playing');
     if (draftAudio.buffer) drawWaveform(null);
+    scheduleKeepAliveStop();
   }
 
   function togglePreview() {
